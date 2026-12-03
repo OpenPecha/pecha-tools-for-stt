@@ -1,9 +1,14 @@
-import { NextRequest } from "next/server";
 import { parse } from "papaparse";
 import prisma from "@/service/db";
 import { Prisma } from "@prisma/client";
+import { requireFinalReviewerApi } from "@/lib/auth/requireUser";
+import { withAccessLog } from "@/lib/logger/with-access-log";
 
-export async function POST(req: NextRequest) {
+// [Reason] Use Request (not NextRequest) so the handler matches withAccessLog's typed signature
+export const POST = withAccessLog(async (req: Request) => {
+  // [Reason] CSV import is admin-only (FINAL_REVIEWER).
+  const auth = await requireFinalReviewerApi();
+  if ("response" in auth) return auth.response;
   try {
     // Reset sequence before processing
     const result = await prisma.$queryRaw`
@@ -62,8 +67,9 @@ export async function POST(req: NextRequest) {
     const tasks: Prisma.TaskCreateManyInput[] = parsedResult.data
       .map((row) => ({
         group_id: groupId,
+        // [Reason] Match Task.inference_transcript VarChar(2500) column limit
         inference_transcript: row.inference_transcript
-          ? row.inference_transcript.slice(0, 500)
+          ? row.inference_transcript.slice(0, 2500)
           : null,
         file_name: row.file_name?.slice(0, 255) || "",
         url: row.url || "",
@@ -128,6 +134,6 @@ export async function POST(req: NextRequest) {
       { status: 500 }
     );
   }
-}
+});
 
 export const runtime = "nodejs";

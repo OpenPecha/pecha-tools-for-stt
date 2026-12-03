@@ -10,181 +10,205 @@ import {
   getUserSpecificTasksCount,
   getUserSubmittedAndReviewedSecs,
 } from "./task";
-import { utcToIst } from "@/lib/istCurrentTime";
+import { buildDateFilter } from "@/lib/reportDateRange";
+// [Reason] Admin authorization source for user-management mutations.
+import { getSessionUser } from "@/lib/auth/requireUser";
+import { userAssignmentScopeChanged } from "@/lib/release-in-progress-assignments";
+import { releaseInProgressAssignmentsForUser } from "@/service/task-service";
 
 const levenshtein = require("fast-levenshtein");
 
+/* -------------------- USERS -------------------- */
+
+// Get all users with group info (task counts omitted — unused by callers and expensive)
 export const getAllUser = async () => {
   try {
     const users = await prisma.user.findMany({
       include: {
-        _count: {
-          select: {
-            transcriber_task: true,
-            reviewer_task: true,
-            final_reviewer_task: true,
-          },
-        },
         group: true,
       },
-      orderBy: {
-        id: "asc",
-      },
+      orderBy: { id: "asc" },
     });
     return users;
   } catch (error) {
-    console.error("Error getting all the user:", error);
+    console.error("Error getting all the users:", error);
     throw new Error(error);
   }
 };
 
-export const createUser = async (formData) => {
-  const name = formData.get("name");
-  const email = formData.get("email");
+// Create new user
+export const createUser = async (_prevState, formData) => {
+  // [Reason] Admin-only: only FINAL_REVIEWER may create users.
+  const _admin = await getSessionUser();
+  if (!_admin || _admin.role !== "FINAL_REVIEWER") return { error: "Forbidden" };
+  let name = formData.get("name")?.trim();
+  const email = formData.get("email")?.trim();
   const groupId = formData.get("group_id");
   const role = formData.get("role");
+  // [Reason] Optional Slack Member ID for queue-empty DMs; blank clears to NULL
+  const slackRaw = formData.get("slack_user_id");
+  const slack_user_id =
+    typeof slackRaw === "string" && slackRaw.trim() ? slackRaw.trim() : null;
+
+  if ((!name || name === email) && email) {
+    name = email.split("@")[0];
+  }
+
   try {
-    // check if username  and email already exists
-    const userByName = await prisma.user.findUnique({
-      where: {
-        name: name,
-      },
-    });
+    // Check for duplicates
+    const [userByName, userByEmail] = await Promise.all([
+      prisma.user.findFirst({ where: { name } }),
+      prisma.user.findFirst({ where: { email } }),
+    ]);
 
-    const userByEmail = await prisma.user.findUnique({
-      where: {
-        email: email,
-      },
-    });
+    if (userByName && userByEmail) return { error: "User already exists with the same username and email" };
+    if (userByName) return { error: "User already exists with the same username" };
+    if (userByEmail) return { error: "User already exists with the same email" };
 
-    if (userByName && userByEmail) {
-      return {
-        error: "User already exists with the same username and email",
-      };
-    } else if (userByName) {
-      return {
-        error: "User already exists with the same username",
-      };
-    } else if (userByEmail) {
-      return {
-        error: "User already exists with the same email",
-      };
-    }
-    // If no matching user was found, you can proceed with user creating new user
     const newUser = await prisma.user.create({
       data: {
         name,
         email,
         group_id: parseInt(groupId),
         role,
+        slack_user_id,
       },
     });
+
     revalidatePath("/dashboard/user");
-    // if new user is created, send msg to client side that user is created
-    if (newUser) {
+    revalidatePath("/report/department");
+    revalidatePath("/report/group");
+    revalidatePath("/report/user");
+    revalidatePath("/dashboard/user");
+    return newUser ? { success: "User created successfully" } : { error: "Error creating user" };
+  } catch (error) {
+    console.error("Error adding a user:", error);
+    if (error?.code === "P2002") return { error: "Duplicate username or email" };
+    return { error: "Failed to create user. Please try again." };
+  }
+};
+
+// Delete user
+export const deleteUser = async (id) => {
+  // [Reason] Admin-only: only FINAL_REVIEWER may delete users.
+  const _admin = await getSessionUser();
+  if (!_admin || _admin.role !== "FINAL_REVIEWER") return { error: "Forbidden" };
+  try {
+    const taskCount = await prisma.task.count({
+      where: {
+        OR: [
+          { transcriber_id: id },
+          { reviewer_id: id },
+          { final_reviewer_id: id },
+        ],
+      },
+    });
+
+    if (taskCount > 0) {
       return {
-        success: "User created successfully",
-      };
-    } else {
-      return {
-        error: "Error creating user",
+        error: `Cannot delete user. They have ${taskCount} associated task(s). Please reassign or complete these tasks first.`,
       };
     }
-  } catch (error) {
-    //console.log("Error adding a user", error);
-    throw new Error(error);
-  }
-};
 
-export const deleteUser = async (id) => {
-  try {
-    const user = await prisma.user.delete({
-      where: {
-        id,
-      },
-    });
+    await prisma.user.delete({ where: { id } });
     revalidatePath("/dashboard/user");
-    return user;
+    return { success: "User deleted successfully" };
   } catch (error) {
-    //console.log("Error deleting a user", error);
-    throw new Error(error);
+    console.error("Error deleting a user:", error);
+    return { error: "Failed to delete user. Please try again." };
   }
 };
 
+// Delete user via FormData
+export const deleteUserByForm = async (_prevState, formData) => {
+  const idRaw = formData.get("id");
+  const id = typeof idRaw === "string" ? parseInt(idRaw) : Number(idRaw);
+  if (!id || Number.isNaN(id)) return { error: "Invalid user id" };
+  return deleteUser(id);
+};
+
+// Edit user
 export const editUser = async (id, formData) => {
-  const name = formData.get("name");
-  const email = formData.get("email");
+  // [Reason] Admin-only: only FINAL_REVIEWER may edit users.
+  const _admin = await getSessionUser();
+  if (!_admin || _admin.role !== "FINAL_REVIEWER") return { error: "Forbidden" };
+  const name = formData.get("name")?.trim();
+  const email = formData.get("email")?.trim();
   const groupId = formData.get("group_id");
   const role = formData.get("role");
+  // [Reason] Optional Slack Member ID for queue-empty DMs; blank clears to NULL
+  const slackRaw = formData.get("slack_user_id");
+  const slack_user_id =
+    typeof slackRaw === "string" && slackRaw.trim() ? slackRaw.trim() : null;
+  const userId = parseInt(id);
+
   try {
-    // check if username  and email already exists
-    const userId = parseInt(id); // Ensure id is converted to an integer
-    const userByName = await prisma.user.findUnique({
-      where: {
-        name: name,
-        NOT: {
-          id: userId,
+    const [userByName, userByEmail] = await Promise.all([
+      prisma.user.findFirst({ where: { name, NOT: { id: userId } } }),
+      prisma.user.findFirst({ where: { email, NOT: { id: userId } } }),
+    ]);
+
+    if (userByName && userByEmail) return { error: "User already exists with the same username and email" };
+    if (userByName) return { error: "User already exists with the same username" };
+    if (userByEmail) return { error: "User already exists with the same email" };
+
+    const existing = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { group_id: true, role: true },
+    });
+    if (!existing) return { error: "User not found" };
+
+    const newGroupId = parseInt(groupId);
+    const scopeChanged = userAssignmentScopeChanged(
+      { group_id: existing.group_id, role: existing.role },
+      { group_id: newGroupId, role }
+    );
+
+    const updatedUser = await prisma.$transaction(async (tx) => {
+      if (scopeChanged && existing.group_id > 0) {
+        await releaseInProgressAssignmentsForUser(
+          { userId, groupId: existing.group_id },
+          tx
+        );
+      }
+      return tx.user.update({
+        where: { id: userId },
+        data: {
+          name,
+          email,
+          group_id: newGroupId,
+          role,
+          slack_user_id,
         },
-      },
+      });
     });
 
-    const userByEmail = await prisma.user.findUnique({
-      where: {
-        email: email,
-        NOT: {
-          id: userId,
-        },
-      },
-    });
-
-    if (userByName && userByEmail) {
-      return {
-        error: "User already exists with the same username and email",
-      };
-    } else if (userByName) {
-      return {
-        error: "User already exists with the same username",
-      };
-    } else if (userByEmail) {
-      return {
-        error: "User already exists with the same email",
-      };
-    }
-    const updatedUser = await prisma.user.update({
-      where: {
-        id,
-      },
-      data: {
-        name,
-        email,
-        group_id: parseInt(groupId),
-        role,
-      },
-    });
     revalidatePath("/dashboard/user");
-    // if user data is edited , send msg to client side that user is created
-    if (updatedUser) {
-      return {
-        success: "User edited successfully",
-      };
-    } else {
-      return {
-        error: "Error editing user",
-      };
-    }
+    revalidatePath("/report/department");
+    revalidatePath("/report/group");
+    revalidatePath("/report/user");
+    revalidatePath("/dashboard/user");
+    return updatedUser ? { success: "User edited successfully" } : { error: "Error editing user" };
   } catch (error) {
-    //console.log("Error updating a user details", error);
-    throw new Error(error);
+    console.error("Error updating user details:", error);
+    if (error?.code === "P2002") return { error: "Duplicate username or email" };
+    return { error: "Failed to update user. Please try again." };
   }
 };
 
+// Edit user via FormData
+export const editUserByForm = async (_prevState, formData) => {
+  const idRaw = formData.get("id");
+  const id = typeof idRaw === "string" ? parseInt(idRaw) : Number(idRaw);
+  if (!id || Number.isNaN(id)) return { error: "Invalid user id" };
+  return editUser(id, formData);
+};
+
+// Get users of a group (transcribers)
 export const getUsersByGroup = async (groupId) => {
   try {
     const users = await prisma.user.findMany({
-      where: {
-        group_id: parseInt(groupId),
-        role: "TRANSCRIBER",
-      },
+      where: { group_id: parseInt(groupId), role: "TRANSCRIBER" },
     });
     return users;
   } catch (error) {
@@ -193,25 +217,29 @@ export const getUsersByGroup = async (groupId) => {
   }
 };
 
+/* -------------------- REPORTS -------------------- */
+
+// Generate full report for group
 export const generateUserReportByGroup = async (groupId, dates) => {
   try {
     const users = await getUsersByGroup(groupId);
-    // if user is not found, return empty array
-    if (!users) {
-      return [];
-    }
-    const usersStatistic = await Promise.all(
+    if (!users || !users.length) return [];
+
+    const reports = await Promise.all(
       users.map((user) => generateUsersTaskReport(user, dates, groupId))
     );
-    return usersStatistic;
+
+    return reports;
   } catch (error) {
     console.error("Error generating transcriber report by group:", error);
     throw new Error("Failed to generate transcriber report.");
   }
 };
 
+// Generate report for a single user
 export const generateUsersTaskReport = async (user, dates, groupId) => {
   const { id: userId, name } = user;
+
   const [
     submittedTaskCount,
     { submittedSecs, reviewedSecs, trashedSecs },
@@ -220,12 +248,12 @@ export const generateUsersTaskReport = async (user, dates, groupId) => {
     transcriberSyllableCount,
     transcriberCer,
   ] = await Promise.all([
-    getUserSpecificTasksCount(userId, dates),
+    getUserSpecificTasksCount(userId, dates, groupId),
     getUserSubmittedAndReviewedSecs(userId, dates, groupId),
-    getTranscriberTaskList(userId, dates),
+    getTranscriberTaskList(userId, dates, groupId),
     getReviewedCountBasedOnSubmittedAt(userId, dates, groupId),
-    getTranscriberSyllableCount(userId, dates),
-    getTranscriberCer(userId, dates),
+    getTranscriberSyllableCount(userId, dates, groupId),
+    getTranscriberCer(userId, dates, groupId),
   ]);
 
   const transcriberObj = {
@@ -246,177 +274,153 @@ export const generateUsersTaskReport = async (user, dates, groupId) => {
     totalCer: 0,
   };
 
-  const updatedTranscriberObj = await UserTaskReport(transcriberObj, userTasks);
-
-  return updatedTranscriberObj;
+  return UserTaskReport(transcriberObj, userTasks);
 };
 
-const getTranscriberCer = async (id, dates) => {
+/* -------------------- UTILITIES -------------------- */
+
+// Compute CER for user
+const getTranscriberCer = async (id, dates, groupId) => {
   const { from: fromDate, to: toDate } = dates;
-  const transcriberId = parseInt(id); // Ensure id is an integer
-  const dateFilter = buildDateFilter(fromDate, toDate);
+  const transcriberId = parseInt(id);
+  const dateFilter = buildDateFilter("submitted_at", fromDate, toDate);
+
   try {
     const tasks = await prisma.task.findMany({
       where: {
         transcriber_id: transcriberId,
+        group_id: parseInt(groupId),
         ...dateFilter,
       },
-      select: {
-        inference_transcript: true,
-        transcript: true,
-      },
+      select: { inference_transcript: true, transcript: true },
     });
-    const transcriberCer = tasks.reduce((acc, task) => {
+
+    return tasks.reduce((acc, task) => {
       if (task.transcript && task.inference_transcript) {
-        const cer = levenshtein.get(task.inference_transcript, task.transcript);
-        acc += cer;
+        acc += levenshtein.get(task.inference_transcript, task.transcript);
       }
       return acc;
     }, 0);
-    return transcriberCer;
   } catch (error) {
-    console.log("Error getting transcriber cer:", error);
+    console.error("Error getting transcriber CER:", error);
+    return 0;
   }
 };
 
-const getTranscriberSyllableCount = async (id, dates) => {
+// Count Tibetan syllables for user
+function tibetanSyllableCount(text) {
+  if (!text) return 0;
+  return text
+    .replace(/[^\u0F00-\u0FFF]+/g, "")
+    .split(/[་།]/)
+    .filter(Boolean).length;
+}
+
+const getTranscriberSyllableCount = async (id, dates, groupId) => {
   const { from: fromDate, to: toDate } = dates;
-
-  const transcriberId = parseInt(id); // Ensure id is an integer
-
-  const dateFilter = buildDateFilter(fromDate, toDate);
+  const transcriberId = parseInt(id);
+  const group_id = parseInt(groupId);
+  const dateFilter = buildDateFilter("submitted_at", fromDate, toDate);
 
   try {
-    const transcriberTasks = await prisma.task.findMany({
+    const tasks = await prisma.task.findMany({
       where: {
         transcriber_id: transcriberId,
+        group_id,
         state: { in: ["submitted", "accepted", "finalised"] },
         ...dateFilter,
       },
     });
-    let syllableCount = 0;
 
-    // get the sum of syllable count of all the tasks
-    transcriberTasks.map((task) => {
-      const syllables = task.transcript
-        ? splitIntoSyllables(task.transcript).length
-        : 0;
-      syllableCount += syllables;
-    });
-    return syllableCount;
+    return tasks.reduce((count, task) => count + tibetanSyllableCount(task.transcript), 0);
   } catch (error) {
-    console.log("Error getting transcriber syllable count:", error);
+    console.error("Error getting transcriber syllable count:", error);
+    return 0;
   }
-};
+}
 
-const buildDateFilter = (fromDate, toDate) => {
-  if (fromDate && toDate) {
-    return {
-      submitted_at: {
-        gte: utcToIst(new Date(fromDate)),
-        lte: utcToIst(new Date(toDate)),
-      },
-    };
-  }
-  return {};
-};
 
+
+// Count reviewed tasks based on submitted_at
 export const getReviewedCountBasedOnSubmittedAt = async (
   id,
   dates,
   groupId
 ) => {
   const { from: fromDate, to: toDate } = dates;
+  const transcriberId = parseInt(id);
 
-  const transcriberId = parseInt(id); // Ensure id is an integer
-  const group_id = parseInt(groupId); // Ensure groupId is an integer
-
-  const dateFilter = buildDateFilter(fromDate, toDate);
+  const group_id = parseInt(groupId);
+  const dateFilter = buildDateFilter("submitted_at", fromDate, toDate);
 
   try {
-    const reviewedTaskCount = await prisma.task.count({
+    const count = await prisma.task.count({
       where: {
         transcriber_id: transcriberId,
+        group_id,
         state: { in: ["accepted", "finalised"] },
         ...dateFilter,
       },
     });
-
-    return reviewedTaskCount;
+    return count;
   } catch (error) {
     console.error("Error getting reviewed and finalised task count:", error);
     throw new Error("Error fetching task counts.");
   }
 };
 
-// get the task statistics - task reviewed, reviewed secs, syllable count
-export const UserTaskReport = (transcriberObj, userTasks) => {
-  const userTaskSummary = userTasks.reduce((acc, task) => {
+// Generate task report summary
+export const UserTaskReport = (transcriberObj, userTasks) =>
+  userTasks.reduce((acc, task) => {
     if (["accepted", "finalised"].includes(task.state)) {
       acc.noReviewed++;
-      const syllableCount = task.reviewed_transcript
-        ? splitIntoSyllables(task.reviewed_transcript).length
-        : 0;
-      acc.syllableCount += syllableCount;
-      acc.characterCount += task.transcript ? task.transcript.length : 0;
-      // Ensure both transcripts are available before calculating CER
+      acc.syllableCount += tibetanSyllableCount(task.reviewed_transcript);
+      acc.characterCount += task.transcript?.length || 0;
       if (task.transcript && task.reviewed_transcript) {
-        const cer = levenshtein.get(task.transcript, task.reviewed_transcript);
-        acc.totalCer += cer; // Add CER for each task to total
+        acc.totalCer += levenshtein.get(task.transcript, task.reviewed_transcript);
       }
     }
-    if (task.transcriber_is_correct === false) {
-      acc.noTranscriptCorrected++;
-    }
+    if (task.transcriber_is_correct === false) acc.noTranscriptCorrected++;
     return acc;
   }, transcriberObj);
-  return userTaskSummary;
-};
 
-export const splitIntoSyllables = (transcript) => {
-  // Split the text into syllables using regular expressions
-  const syllables = transcript.split(/[\\s་།]+/);
-  // Filter out empty syllables
-  const filteredSplit = syllables.filter((s) => s !== "");
-  return filteredSplit;
-};
+// Split transcript into syllables
+export const splitIntoSyllables = (transcript) =>
+  transcript.split(/[\\s་།]+/).filter(Boolean);
 
+/* -------------------- REVIEWERS -------------------- */
+
+// Get reviewers of a group
 export const reviewerOfGroup = async (groupId) => {
   try {
-    const reviewers = await prisma.user.findMany({
-      where: {
-        group_id: parseInt(groupId),
-        role: "REVIEWER",
-      },
-    });
-    return reviewers;
+    return await prisma.user.findMany({ where: { group_id: parseInt(groupId), role: "REVIEWER" } });
   } catch (error) {
     console.error("Error getting reviewers of group:", error);
     throw new Error(error);
   }
 };
 
-// for all the reviewers of a group retun the task statistics - task reviewed, task accepted, task finalised
+// Generate reviewer report by group
 export const generateReviewerReportbyGroup = async (groupId, dates) => {
   try {
     const reviewers = await reviewerOfGroup(groupId);
-    const reviewersReport = await Promise.all(
-      reviewers.map((reviewer) => generateReviewerTaskReport(reviewer, dates))
+    return Promise.all(
+      reviewers.map((reviewer) =>
+        generateReviewerTaskReport(reviewer, dates, groupId)
+      )
     );
-
-    return reviewersReport;
   } catch (error) {
-    console.error("Error getting users by group:", error);
+    console.error("Error generating reviewer report:", error);
     throw new Error(error);
   }
 };
 
-export const generateReviewerTaskReport = async (reviewer, dates) => {
+// Generate reviewer task report
+export const generateReviewerTaskReport = async (reviewer, dates, groupId) => {
   const { id, name } = reviewer;
-
   const [reviewerStats, reviewerTasks] = await Promise.all([
-    getReviewerTaskCount(id, dates),
-    getReviewerTaskList(id, dates),
+    getReviewerTaskCount(id, dates, groupId),
+    getReviewerTaskList(id, dates, groupId),
   ]);
 
   const reviewerObj = {
@@ -432,90 +436,48 @@ export const generateReviewerTaskReport = async (reviewer, dates) => {
     characterCount: 0,
   };
 
-  // const updatedReviwerObj = await getReviewerTaskCount(id, dates, reviewerObj);
-  const updatedReviewerObj = await moreReviewerStats(
-    reviewerObj,
-    reviewerTasks
-  );
-
-  return updatedReviewerObj;
+  return moreReviewerStats(reviewerObj, reviewerTasks);
 };
 
-export const moreReviewerStats = (reviewerObj, reviewerTasks) => {
-  const reviewerTaskSummary = reviewerTasks.reduce((acc, task) => {
+// Summarize reviewer tasks
+export const moreReviewerStats = (reviewerObj, reviewerTasks) =>
+  reviewerTasks.reduce((acc, task) => {
     if (task.reviewed_transcript && task.final_transcript) {
-      if (task.reviewer_is_correct === false) {
-        acc.noReviewedTranscriptCorrected++;
-      }
-      acc.characterCount += task.reviewed_transcript
-        ? task.reviewed_transcript.length
-        : 0;
-      const cer = levenshtein.get(
-        task.reviewed_transcript,
-        task.final_transcript
-      );
-      acc.totalCer += cer; // Add CER for each task to total
+      if (task.reviewer_is_correct === false) acc.noReviewedTranscriptCorrected++;
+      acc.characterCount += task.reviewed_transcript?.length || 0;
+      acc.totalCer += levenshtein.get(task.reviewed_transcript, task.final_transcript);
     }
     return acc;
   }, reviewerObj);
-  return reviewerTaskSummary;
-};
 
-// for all the final reviewers of a group retun the task statistics - task finalised, finalised mintues
-export const generateFinalReviewerReportbyGroup = async (groupId, dates) => {
-  try {
-    const finalReviewers = await finalReviewerOfGroup(groupId);
-    const usersReport = generateFinalReviewerTaskReport(
-      finalReviewers,
-      dates,
-      groupId
-    );
-    return usersReport;
-  } catch (error) {
-    console.error("Error getting users by group:", error);
-    throw new Error(error);
-  }
-};
+/* -------------------- FINAL REVIEWERS -------------------- */
 
 export const finalReviewerOfGroup = async (groupId) => {
   try {
-    const finalReviewers = await prisma.user.findMany({
-      where: {
-        group_id: parseInt(groupId),
-        role: "FINAL_REVIEWER",
-      },
-    });
-    return finalReviewers;
+    return await prisma.user.findMany({ where: { group_id: parseInt(groupId), role: "FINAL_REVIEWER" } });
   } catch (error) {
     console.error("Error getting final reviewers of group:", error);
     throw new Error(error);
   }
 };
 
-export const generateFinalReviewerTaskReport = async (
-  finalReviewers,
-  dates,
-  groupId
-) => {
-  const finalReviewerList = [];
+export const generateFinalReviewerReportbyGroup = async (groupId, dates) => {
+  try {
+    const finalReviewers = await finalReviewerOfGroup(groupId);
+    return generateFinalReviewerTaskReport(finalReviewers, dates, groupId);
+  } catch (error) {
+    console.error("Error generating final reviewer report:", error);
+    throw new Error(error);
+  }
+};
 
+export const generateFinalReviewerTaskReport = async (finalReviewers, dates, groupId) => {
+  const finalReviewerList = [];
   for (const finalReviewer of finalReviewers) {
     const { id, name } = finalReviewer;
-
-    const finalReviewerObj = {
-      id,
-      name,
-      noFinalised: 0,
-      finalisedInMin: 0,
-    };
-
-    const updatedFinalReviwerObj = await getFinalReviewerTaskCount(
-      id,
-      dates,
-      finalReviewerObj,
-      groupId
-    );
-    finalReviewerList.push(updatedFinalReviwerObj);
+    const finalReviewerObj = { id, name, noFinalised: 0, finalisedInMin: 0 };
+    const updatedObj = await getFinalReviewerTaskCount(id, dates, finalReviewerObj, groupId);
+    finalReviewerList.push(updatedObj);
   }
   return finalReviewerList;
 };

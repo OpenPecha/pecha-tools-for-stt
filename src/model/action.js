@@ -1,12 +1,15 @@
 "use server";
 
 import { formatTime } from "@/lib/formatTime";
-import { istCurrentTime } from "@/lib/istCurrentTime";
 import prisma from "@/service/db";
 import { revalidatePath } from "next/cache";
-
-const ASSIGN_TASKS = 20;
-const MAX_HISTORY = 10;
+import { createUser } from "./user";
+import { getOrCreateUser } from "@/service/user-service";
+import {
+  applyTaskTransitionToProgressCache,
+  toTaskProgressSnapshot,
+} from "@/lib/user-progress-cache";
+import { ASSIGN_TASKS, HISTORY_PAGE_SIZE } from "@/constants/config";
 //get user detail if exist
 export const getUserDetails = async (username) => {
   try {
@@ -27,28 +30,37 @@ export const getUserDetails = async (username) => {
       },
     });
     if (userData === null) {
-      return null;
+      let formData = new FormData();
+      formData.append("name", username);
+      formData.append("email", username);
+      formData.append("group_id", 0);
+      formData.append("role", "TRANSCRIBER");
+      return await createUser(formData);
     }
     return userData;
   } catch (error) {
     console.error("Failed to retrieve user details:", error);
-    throw new Error("Error fetching user details.");
+    return { error: "Error fetching user details. Please try again." };
   }
 };
 
 // get task based on username
-export const getUserTask = async (username) => {
-  let userTasks;
-  const userData = await getUserDetails(username);
-  if (userData === null) {
-    return {
-      error:
-        "No user found. Please try again with the correct username or email..",
-    };
-  }
+export const getUserTask = async ({ user }) => {
+  // const userData = await getUserDetails(username);
+  // const userData = await getOrCreateUser(username);
+  // if (userData === null) {
+  //   return {
+  //     error: "No user found. Please try again with the correct username or email..",
+  //   };
+  // }
   // if user is found, get the task based on user role
+
   const { id: userId, group_id: groupId, role } = userData;
-  userTasks = await getTasks(groupId, userId, role);
+  const userTasks = await getTasks(groupId, userId, role);
+  // const tasks = await getTasksNEW({ userId, groupId, role })
+  // const tasksCount = await getNumberOfAssignedTaskNEW({ userId, groupId, role })
+  console.log({ userData, userTasks });
+
   const userHistory = await getUserHistory(userId, groupId, role);
   return { userTasks, userData, userHistory };
 };
@@ -78,6 +90,8 @@ export const getNumberOfAssignedTask = async (userId, role, groupId) => {
       [taskField]: null,
     },
   });
+
+  console.log("count", count);
   return count;
 };
 
@@ -102,7 +116,7 @@ export const getTasks = async (groupId, userId, role) => {
   const { state, taskField } = roleParams[role];
 
   if (!state || !taskField) {
-    throw new Error(`Invalid role provided: ${role}`);
+    return { error: `Invalid role provided: ${role}` };
   }
 
   try {
@@ -132,9 +146,9 @@ export const getTasks = async (groupId, userId, role) => {
     console.error(
       `Failed to retrieve or assign tasks for role ${role}: ${error.message}`
     );
-    throw new Error(
-      `Failed to retrieve or assign tasks for role ${role}: ${error.message}`
-    );
+    return {
+      error: `Failed to retrieve or assign tasks for role ${role}. Please try again.`
+    };
   }
 };
 
@@ -154,7 +168,7 @@ export const assignMoreTasks = async (groupId, userId, role) => {
   const { state, taskField } = roleParams[role];
 
   if (!state || !taskField) {
-    throw new Error(`Invalid role provided: ${role}`);
+    return { error: `Invalid role provided: ${role}` };
   }
   try {
     let unassignedTasks = await prisma.task.findMany({
@@ -196,9 +210,9 @@ export const assignMoreTasks = async (groupId, userId, role) => {
     console.error(
       `Failed to retrieve or assign tasks for role ${role}: ${error.message}`
     );
-    throw new Error(
-      `Failed to retrieve or assign tasks for role ${role}: ${error.message}`
-    );
+    return {
+      error: `Failed to retrieve or assign tasks for role ${role}. Please try again.`
+    };
   }
 };
 
@@ -244,7 +258,8 @@ export const updateTask = async (
   transcript,
   task,
   role,
-  currentTime
+  currentTime,
+  transcriptMarks = null
 ) => {
   const changeState = await changeTaskState(task, role, action);
   let duration = null;
@@ -259,6 +274,25 @@ export const updateTask = async (
     let timeDiff = endTime - startTime;
     duration = formatTime(timeDiff);
   }
+
+  const marksPayload =
+    action === "reject" &&
+    transcriptMarks &&
+    Array.isArray(transcriptMarks.ranges) &&
+    transcriptMarks.ranges.length > 0 &&
+    (role === "REVIEWER" || role === "FINAL_REVIEWER")
+      ? {
+          by: role,
+          text: transcript,
+          ranges: transcriptMarks.ranges,
+        }
+      : null;
+
+  const existing = await prisma.Task.findUnique({
+    where: { id },
+    select: { reviewer_id: true, final_reviewer_id: true },
+  });
+
   switch (role) {
     case "TRANSCRIBER":
       try {
@@ -268,10 +302,13 @@ export const updateTask = async (
           },
           data: {
             state: changeState.state,
-            transcript: changeState.state === "trashed" ? null : transcript,
+            transcript: transcript,
             reviewed_transcript: null,
             final_transcript: null,
-            submitted_at: istCurrentTime(),
+            transcript_marks: null,
+            is_resubmission:
+              action === "submit" && Boolean(existing?.reviewer_id),
+            submitted_at: new Date(),
             duration: duration,
           },
         });
@@ -286,7 +323,7 @@ export const updateTask = async (
         }
       } catch (error) {
         console.error("Error updating TRANSCRIBER task", error);
-        throw new Error("Error updating TRANSCRIBER task");
+        return { error: "Failed to update TRANSCRIBER task. Please try again." };
       }
       break;
     case "REVIEWER":
@@ -303,11 +340,14 @@ export const updateTask = async (
                 ? transcript
                 : task.transcript,
             reviewed_transcript:
-              changeState.state === "trashed" ||
               changeState.state === "transcribing"
                 ? null
                 : transcript,
-            reviewed_at: istCurrentTime(),
+            transcript_marks:
+              action === "reject" ? marksPayload : null,
+            is_resubmission:
+              action === "submit" && Boolean(existing?.final_reviewer_id),
+            reviewed_at: new Date(),
           },
         });
         if (updatedTask) {
@@ -321,7 +361,7 @@ export const updateTask = async (
         }
       } catch (error) {
         console.error("Error updating REVIEWER task", error);
-        throw new Error("Error updating REVIEWER task");
+        return { error: "Failed to update REVIEWER task. Please try again." };
       }
       break;
     case "FINAL_REVIEWER":
@@ -338,11 +378,13 @@ export const updateTask = async (
                 ? transcript
                 : task.reviewed_transcript,
             final_transcript:
-              changeState.state === "trashed" ||
               changeState.state === "submitted"
                 ? null
                 : transcript,
-            finalised_reviewed_at: istCurrentTime(),
+            transcript_marks:
+              action === "reject" ? marksPayload : null,
+            is_resubmission: false,
+            finalised_reviewed_at: new Date(),
           },
         });
         if (updatedTask) {
@@ -356,7 +398,7 @@ export const updateTask = async (
         }
       } catch (error) {
         console.error("Error updating FINAL_REVIEWER task", error);
-        throw new Error("Error updating FINAL_REVIEWER task");
+        return { error: "Failed to update FINAL_REVIEWER task. Please try again." };
       }
       break;
     default:
@@ -393,12 +435,37 @@ export const taskToastMsg = async (action) => {
 
 // admin level to revert the state of a task based on state send from frontend
 export const revertTaskState = async (id, state) => {
-  const newState =
-    state === "submitted"
-      ? "transcribing"
-      : state === "accepted"
-      ? "submitted"
-      : "accepted";
+  let newState;
+
+  // [Reason] Load full pre-revert task snapshot for targeted progress cache updates
+  const beforeTask = await prisma.Task.findUnique({
+    where: { id },
+    select: {
+      state: true,
+      group_id: true,
+      transcriber_id: true,
+      reviewer_id: true,
+      final_reviewer_id: true,
+    },
+  });
+
+  if (state === "trashed") {
+    const task = beforeTask;
+    if (task?.final_reviewer_id) {
+      newState = "accepted";
+    } else if (task?.reviewer_id) {
+      newState = "submitted";
+    } else {
+      newState = "transcribing";
+    }
+  } else {
+    newState =
+      state === "submitted"
+        ? "transcribing"
+        : state === "accepted"
+        ? "submitted"
+        : "accepted";
+  }
 
   try {
     const updatedTask = await prisma.Task.update({
@@ -407,9 +474,16 @@ export const revertTaskState = async (id, state) => {
       },
       data: {
         state: newState,
+        transcript_marks: state === "trashed" ? { is_reverted: true } : undefined,
       },
     });
     if (updatedTask) {
+      if (beforeTask) {
+        applyTaskTransitionToProgressCache(
+          toTaskProgressSnapshot(beforeTask),
+          toTaskProgressSnapshot(updatedTask)
+        );
+      }
       return {
         success: "Task state reverted successfully",
       };
@@ -420,7 +494,7 @@ export const revertTaskState = async (id, state) => {
     }
   } catch (error) {
     console.error("Error reverting task state", error);
-    throw new Error("Error reverting task state");
+    return { error: "Failed to revert task state. Please try again." };
   }
 };
 
@@ -434,7 +508,7 @@ export const getUserHistory = async (userId, groupId, role) => {
           ? { in: ["submitted", "trashed"] }
           : role === "REVIEWER"
           ? { in: ["accepted", "trashed"] }
-          : "finalised",
+          : { in: ["finalised", "trashed"] },
       group_id: parseInt(groupId),
     };
 
@@ -460,11 +534,12 @@ export const getUserHistory = async (userId, groupId, role) => {
         reviewed_transcript: true,
         final_transcript: true,
       },
-      take: MAX_HISTORY,
+      // [Reason] Match sidebar pagination: latest 5 history tasks per fetch
+      take: HISTORY_PAGE_SIZE,
     });
     return userHistory;
   } catch (error) {
     console.error("Failed to retrieve user history:", error);
-    throw new Error("Failed fetching user history.");
+    return { error: "Failed to fetch user history. Please try again." };
   }
 };
