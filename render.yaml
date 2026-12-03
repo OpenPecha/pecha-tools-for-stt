@@ -3,14 +3,18 @@ services:
     name: stt-tool
     env: node
     plan: standard
-    buildCommand: npm ci --production=false && npm run build && npm prune --production
-    startCommand: npx prisma migrate deploy && npm run start
+    buildCommand: npm ci --production=false && npx prisma generate && npx prisma migrate deploy && npm run build && npm prune --production
+    startCommand: npm run start
     autoDeploy: false
     envVars:
       - key: NODE_VERSION
-        value: ~16.14.2
+        value: 18.20.3  # Use Node 18 LTS
       - key: NODE_ENV
         value: production
+
+      - key: APP_VERSION # This is the version of the application/health check
+        value: 1.0.0
+
       - key: DATABASE_URL
         fromDatabase:
           name: stt-pg

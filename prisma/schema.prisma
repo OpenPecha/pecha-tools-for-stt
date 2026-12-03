@@ -10,13 +10,24 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
+enum PayCategory {
+  AB
+  MV
+  TT
+  GR
+  UK
+}
+
 model Group {
-  id            Int         @id @default(autoincrement())
-  name          String      @db.VarChar(255)
-  users         User[]
-  tasks         Task[]
-  Department    Department? @relation(fields: [department_id], references: [id])
-  department_id Int?
+  id                   Int         @id @default(autoincrement())
+  name                 String      @db.VarChar(255)
+  pay_category         PayCategory @default(MV)
+  // [Reason] Per-group flag for Slack queue milestone DMs (default off for existing groups)
+  notification_enabled Boolean     @default(false)
+  users                User[]
+  tasks                Task[]
+  Department           Department? @relation(fields: [department_id], references: [id])
+  department_id        Int?
 }
 
 model Department {
@@ -45,10 +56,14 @@ model Task {
   group_id               Int
   group                  Group     @relation(fields: [group_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
   state                  State     @default(transcribing)
-  inference_transcript   String?   @db.VarChar(500)
-  transcript             String?   @db.VarChar(500)
-  reviewed_transcript    String?   @db.VarChar(500)
-  final_transcript       String?   @db.VarChar(500)
+  inference_transcript   String?   @db.VarChar(2500)
+  transcript             String?   @db.VarChar(2500)
+  reviewed_transcript    String?   @db.VarChar(2500)
+  final_transcript       String?   @db.VarChar(2500)
+  // Reject feedback: { by, text, ranges: [{ start, end }] }
+  transcript_marks       Json?
+  // True when task was rejected and then submitted again
+  is_resubmission        Boolean   @default(false)
   file_name              String    @unique @db.VarChar(255)
   url                    String    @unique @db.Text
   transcriber_id         Int?
@@ -65,16 +80,37 @@ model Task {
   audio_duration         Float     @default(0)
   transcriber_is_correct Boolean?
   reviewer_is_correct    Boolean?
+
+  // Matches the indexes created by migrations.
+  // The database also has three partial "unassigned queue" indexes
+  // (Task_unassigned_transcribing_idx, Task_unassigned_submitted_idx,
+  // Task_unassigned_accepted_idx) that Prisma can't express. Task assignment
+  // depends on them: if a generated migration ever drops them, remove those lines.
+  @@index([group_id, state])
+  @@index([state])
+  // Task queue per role (getTasks): role id + group + state, ordered by id
+  @@index([transcriber_id, group_id, state, id])
+  @@index([reviewer_id, group_id, state, id])
+  @@index([final_reviewer_id, group_id, state, id])
+  // History per role (getUserHistory) and reports by date
+  @@index([transcriber_id, submitted_at])
+  @@index([reviewer_id, reviewed_at])
+  @@index([final_reviewer_id, finalised_reviewed_at])
 }
 
 model User {
-  id                  Int    @id @default(autoincrement())
-  name                String @unique @db.VarChar(255)
-  email               String @unique @db.VarChar(255)
+  id                  Int     @id @default(autoincrement())
+  name                String  @unique @db.VarChar(255)
+  email               String  @unique @db.VarChar(255)
   group_id            Int
-  role                Role   @default(TRANSCRIBER)
-  transcriber_task    Task[] @relation("TranscriberTasks")
-  reviewer_task       Task[] @relation("ReviewerTasks")
-  final_reviewer_task Task[] @relation("FinalReviewerTasks")
-  group               Group  @relation(fields: [group_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  role                Role    @default(TRANSCRIBER)
+  // [Reason] Optional Slack Member ID for DM notifications (most users leave NULL)
+  slack_user_id       String? @db.VarChar(20)
+  transcriber_task    Task[]  @relation("TranscriberTasks")
+  reviewer_task       Task[]  @relation("ReviewerTasks")
+  final_reviewer_task Task[]  @relation("FinalReviewerTasks")
+  group               Group   @relation(fields: [group_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  // Speed up fetching users by group and role
+  @@index([group_id, role])
 }
