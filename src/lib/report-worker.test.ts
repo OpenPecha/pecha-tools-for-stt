@@ -7,7 +7,7 @@ import { buildReportInWorker } from "./report-worker-client";
 const day = new Date("2026-12-15T00:00:00Z");
 const input = {
   users: [{ id: 1, name: "A", role: "TRANSCRIBER" }],
-  tasks: [
+  batches: [[
     {
       id: 1,
       state: "accepted",
@@ -19,7 +19,7 @@ const input = {
       submitted_at: day,
       reviewed_at: day,
     },
-  ],
+  ]],
   from: new Date("2026-12-01T00:00:00Z"),
   to: new Date("2026-12-31T00:00:00Z"),
 };
@@ -35,8 +35,26 @@ describe("buildReportInWorker", () => {
   });
 
   it("rejects when the calculation fails, then keeps working", async () => {
-    await assert.rejects(buildReportInWorker({ ...input, tasks: [null as any] }));
+    await assert.rejects(buildReportInWorker({ ...input, batches: [[null as any]] }));
     assert.equal((await buildReportInWorker(input)).users.length, 1);
+  });
+
+  it("adds up batches before rounding, so batch size never changes pay", async () => {
+    const task = { ...input.batches[0][0], audio_duration: 0.2 };
+    const all = Array.from({ length: 9 }, () => task);
+    const one = await buildReportInWorker({ ...input, batches: [all] });
+    const many = await buildReportInWorker({ ...input, batches: all.map((t) => [t]) });
+    assert.deepEqual(many, one);
+    assert.equal(many.users[0].reviewedInMin, 0.03);
+  });
+
+  it("rejects when loading a batch fails, then keeps working", async () => {
+    async function* broken() {
+      yield input.batches[0];
+      throw new Error("db down");
+    }
+    await assert.rejects(buildReportInWorker({ ...input, batches: broken() }), /db down/);
+    assert.equal((await buildReportInWorker(input)).users[0].noReviewed, 1);
   });
 
   it("rejects waiting reports on a crash, then starts a new worker", async () => {

@@ -23,253 +23,195 @@ function inRange(dt, from, to) {
 
 /* ---------- main engine ---------- */
 
-function buildReport({
-  users,
-  tasks,
-  from,
-  to,
-}) {
-  /* ---------- CACHES (Request Level) ---------- */
-  const syllableCache = new Map();
-  const getSyllables = (txt) => {
-    if (!txt) return 0;
-    const cached = syllableCache.get(txt);
-    if (cached !== undefined) return cached;
+// [Reason] Keeps only running totals so tasks can arrive in small batches; holding every transcript got the server killed for memory
+function createReport({ users, from, to }) {
+  const transcribers = new Map();
+  const reviewers = new Map();
+  const finalReviewers = new Map();
 
-    const val = tibetanSyllableCount(txt);
-    syllableCache.set(txt, val);
-    return val;
-  };
-
-  const cerCache = new Map();
-  const getCer = (a, b) => {
-    if (!a || !b) return 0;
-    const key = a < b ? `${a}|${b}` : `${b}|${a}`;
-    const cached = cerCache.get(key);
-    if (cached !== undefined) return cached;
-
-    const val = levenshtein.get(a, b);
-    cerCache.set(key, val);
-    return val;
-  };
-
-  /* ---------- TASK MAPS ---------- */
-  const transcriberMap = new Map();
-  const reviewerMap = new Map();
-  const finalReviewerMap = new Map();
-
-  for (const t of tasks) {
-    if (t.transcriber_id !== null && t.transcriber_id !== undefined) {
-      let bucket = transcriberMap.get(t.transcriber_id);
-      if (!bucket) {
-        bucket = [];
-        transcriberMap.set(t.transcriber_id, bucket);
-      }
-      bucket.push(t);
-    }
-
-    if (t.reviewer_id !== null && t.reviewer_id !== undefined) {
-      let bucket = reviewerMap.get(t.reviewer_id);
-      if (!bucket) {
-        bucket = [];
-        reviewerMap.set(t.reviewer_id, bucket);
-      }
-      bucket.push(t);
-    }
-
-    if (t.final_reviewer_id !== null && t.final_reviewer_id !== undefined) {
-      let bucket = finalReviewerMap.get(t.final_reviewer_id);
-      if (!bucket) {
-        bucket = [];
-        finalReviewerMap.set(t.final_reviewer_id, bucket);
-      }
-      bucket.push(t);
+  for (const u of users) {
+    if (u.role === "TRANSCRIBER") {
+      transcribers.set(u.id, {
+        user: u,
+        submittedSecs: 0,
+        reviewedSecs: 0,
+        trashedSecs: 0,
+        noSubmitted: 0,
+        noReviewedBasedOnSubmitted: 0,
+        noReviewed: 0,
+        syllableCount: 0,
+        transcriberSyllableCount: 0,
+        transcriberCer: 0,
+        totalCer: 0,
+        noTranscriptCorrected: 0,
+        characterCount: 0,
+      });
+    } else if (u.role === "REVIEWER") {
+      reviewers.set(u.id, {
+        user: u,
+        reviewedSecs: 0,
+        noReviewed: 0,
+        noAccepted: 0,
+        noFinalised: 0,
+        noReviewedTranscriptCorrected: 0,
+        characterCount: 0,
+        totalCer: 0,
+      });
+    } else if (u.role === "FINAL_REVIEWER") {
+      finalReviewers.set(u.id, { user: u, noFinalised: 0, finalisedSecs: 0 });
     }
   }
 
-  /* ---------- OUTPUT ---------- */
-  const usersOut = [];
-  const reviewersOut = [];
-  const finalReviewersOut = [];
+  function addTranscriberTask(s, t) {
+    /* submitted window */
+    if (
+      ["submitted", "accepted", "finalised"].includes(t.state) &&
+      inRange(t.submitted_at, from, to)
+    ) {
+      s.noSubmitted++;
+      s.submittedSecs += t.audio_duration || 0;
+      s.transcriberSyllableCount += tibetanSyllableCount(t.transcript);
 
-  /* ---------- USERS ---------- */
-  for (const u of users) {
-    /* ===== TRANSCRIBER ===== */
-    if (u.role === "TRANSCRIBER") {
-      const userTasks = transcriberMap.get(u.id) ?? [];
-
-      let submittedSecs = 0;
-      let reviewedSecs = 0;
-      let trashedSecs = 0;
-      let noSubmitted = 0;
-      let noReviewedBasedOnSubmitted = 0;
-      let noReviewed = 0;
-      let syllableCount = 0;
-      let transcriberSyllableCount = 0;
-      let transcriberCer = 0;
-      let totalCer = 0;
-      let noTranscriptCorrected = 0;
-      let characterCount = 0;
-
-      for (const t of userTasks) {
-        /* submitted window */
-        if (
-          ["submitted", "accepted", "finalised"].includes(t.state) &&
-          inRange(t.submitted_at, from, to)
-        ) {
-          noSubmitted++;
-          submittedSecs += t.audio_duration || 0;
-          transcriberSyllableCount += getSyllables(t.transcript);
-
-          if (t.inference_transcript && t.transcript) {
-            transcriberCer += getCer(t.inference_transcript, t.transcript);
-          }
-        }
-
-        /* reviewed */
-        if (
-          ["accepted", "finalised"].includes(t.state) &&
-          inRange(t.reviewed_at, from, to)
-        ) {
-          noReviewed++;
-          reviewedSecs += t.audio_duration || 0;
-          syllableCount += getSyllables(t.reviewed_transcript);
-          characterCount += t.transcript?.length || 0;
-
-          if (t.transcript && t.reviewed_transcript) {
-            totalCer += getCer(t.transcript, t.reviewed_transcript);
-          }
-
-          if (t.transcriber_is_correct === false)
-            noTranscriptCorrected++;
-        }
-
-        /* reviewed based on submitted */
-        if (
-          ["accepted", "finalised"].includes(t.state) &&
-          inRange(t.submitted_at, from, to)
-        ) {
-          noReviewedBasedOnSubmitted++;
-        }
-
-        /* trashed */
-        if (
-          t.state === "trashed" &&
-          inRange(t.submitted_at, from, to)
-        ) {
-          trashedSecs += t.audio_duration || 0;
-        }
+      if (t.inference_transcript && t.transcript) {
+        s.transcriberCer += levenshtein.get(t.inference_transcript, t.transcript);
       }
-
-      usersOut.push({
-        id: u.id,
-        name: u.name,
-        noSubmitted,
-        noReviewedBasedOnSubmitted,
-        noReviewed,
-        submittedInMin: +(submittedSecs / 60).toFixed(2),
-        reviewedInMin: +(reviewedSecs / 60).toFixed(2),
-        trashedInMin: +(trashedSecs / 60).toFixed(2),
-        syllableCount,
-        transcriberSyllableCount,
-        transcriberCer,
-        noTranscriptCorrected,
-        characterCount,
-        totalCer,
-      });
     }
 
-    /* ===== REVIEWER ===== */
-    if (u.role === "REVIEWER") {
-      const userTasks = reviewerMap.get(u.id) ?? [];
+    /* reviewed */
+    if (
+      ["accepted", "finalised"].includes(t.state) &&
+      inRange(t.reviewed_at, from, to)
+    ) {
+      s.noReviewed++;
+      s.reviewedSecs += t.audio_duration || 0;
+      s.syllableCount += tibetanSyllableCount(t.reviewed_transcript);
+      s.characterCount += t.transcript?.length || 0;
 
-      let reviewedSecs = 0;
-      let noReviewed = 0;
-      let noAccepted = 0;
-      let noFinalised = 0;
-      let noReviewedTranscriptCorrected = 0;
-      let characterCount = 0;
-      let totalCer = 0;
-
-      for (const t of userTasks) {
-        if (
-          ["accepted", "finalised"].includes(t.state) &&
-          inRange(t.reviewed_at, from, to)
-        ) {
-          noReviewed++;
-          reviewedSecs += t.audio_duration || 0;
-
-          if (t.state === "accepted") noAccepted++;
-          if (t.state === "finalised") noFinalised++;
-
-          if (t.reviewed_transcript && t.final_transcript) {
-            characterCount += t.reviewed_transcript?.length || 0;
-            totalCer += getCer(t.reviewed_transcript, t.final_transcript);
-
-            if (t.reviewer_is_correct === false)
-              noReviewedTranscriptCorrected++;
-          }
-        }
+      if (t.transcript && t.reviewed_transcript) {
+        s.totalCer += levenshtein.get(t.transcript, t.reviewed_transcript);
       }
 
-      reviewersOut.push({
-        id: u.id,
-        name: u.name,
-        noReviewed,
-        noAccepted,
-        noFinalised,
-        reviewedInMin: +(reviewedSecs / 60).toFixed(2),
-        noReviewedTranscriptCorrected,
-        totalCer,
-        characterCount,
-      });
+      if (t.transcriber_is_correct === false) s.noTranscriptCorrected++;
     }
 
-    /* ===== FINAL REVIEWER ===== */
-    if (u.role === "FINAL_REVIEWER") {
-      const userTasks = finalReviewerMap.get(u.id) ?? [];
+    /* reviewed based on submitted */
+    if (
+      ["accepted", "finalised"].includes(t.state) &&
+      inRange(t.submitted_at, from, to)
+    ) {
+      s.noReviewedBasedOnSubmitted++;
+    }
 
-      let noFinalised = 0;
-      let finalisedSecs = 0;
+    /* trashed */
+    if (t.state === "trashed" && inRange(t.submitted_at, from, to)) {
+      s.trashedSecs += t.audio_duration || 0;
+    }
+  }
 
-      for (const t of userTasks) {
-        if (
-          t.state === "finalised" &&
-          inRange(t.finalised_reviewed_at, from, to)
-        ) {
-          noFinalised++;
-          finalisedSecs += t.audio_duration || 0;
-        }
+  function addReviewerTask(s, t) {
+    if (
+      ["accepted", "finalised"].includes(t.state) &&
+      inRange(t.reviewed_at, from, to)
+    ) {
+      s.noReviewed++;
+      s.reviewedSecs += t.audio_duration || 0;
+
+      if (t.state === "accepted") s.noAccepted++;
+      if (t.state === "finalised") s.noFinalised++;
+
+      if (t.reviewed_transcript && t.final_transcript) {
+        s.characterCount += t.reviewed_transcript.length;
+        s.totalCer += levenshtein.get(t.reviewed_transcript, t.final_transcript);
+
+        if (t.reviewer_is_correct === false) s.noReviewedTranscriptCorrected++;
       }
+    }
+  }
 
-      finalReviewersOut.push({
-        id: u.id,
-        name: u.name,
-        noFinalised,
-        finalisedInMin: +(finalisedSecs / 60).toFixed(2),
-      });
+  function addFinalReviewerTask(s, t) {
+    if (t.state === "finalised" && inRange(t.finalised_reviewed_at, from, to)) {
+      s.noFinalised++;
+      s.finalisedSecs += t.audio_duration || 0;
     }
   }
 
   return {
-    users: usersOut,
-    reviewers: reviewersOut,
-    finalReviewers: finalReviewersOut,
+    add(tasks) {
+      for (const t of tasks) {
+        const transcriber = transcribers.get(t.transcriber_id);
+        if (transcriber) addTranscriberTask(transcriber, t);
+        const reviewer = reviewers.get(t.reviewer_id);
+        if (reviewer) addReviewerTask(reviewer, t);
+        const finalReviewer = finalReviewers.get(t.final_reviewer_id);
+        if (finalReviewer) addFinalReviewerTask(finalReviewer, t);
+      }
+    },
+
+    finish() {
+      return {
+        users: [...transcribers.values()].map((s) => ({
+          id: s.user.id,
+          name: s.user.name,
+          noSubmitted: s.noSubmitted,
+          noReviewedBasedOnSubmitted: s.noReviewedBasedOnSubmitted,
+          noReviewed: s.noReviewed,
+          submittedInMin: +(s.submittedSecs / 60).toFixed(2),
+          reviewedInMin: +(s.reviewedSecs / 60).toFixed(2),
+          trashedInMin: +(s.trashedSecs / 60).toFixed(2),
+          syllableCount: s.syllableCount,
+          transcriberSyllableCount: s.transcriberSyllableCount,
+          transcriberCer: s.transcriberCer,
+          noTranscriptCorrected: s.noTranscriptCorrected,
+          characterCount: s.characterCount,
+          totalCer: s.totalCer,
+        })),
+        reviewers: [...reviewers.values()].map((s) => ({
+          id: s.user.id,
+          name: s.user.name,
+          noReviewed: s.noReviewed,
+          noAccepted: s.noAccepted,
+          noFinalised: s.noFinalised,
+          reviewedInMin: +(s.reviewedSecs / 60).toFixed(2),
+          noReviewedTranscriptCorrected: s.noReviewedTranscriptCorrected,
+          totalCer: s.totalCer,
+          characterCount: s.characterCount,
+        })),
+        finalReviewers: [...finalReviewers.values()].map((s) => ({
+          id: s.user.id,
+          name: s.user.name,
+          noFinalised: s.noFinalised,
+          finalisedInMin: +(s.finalisedSecs / 60).toFixed(2),
+        })),
+      };
+    },
   };
 }
 
-// [Reason] Answer each request by id; report failures explicitly so pay is never shown from a partial result
+// [Reason] Reports in progress by id. Every message is answered, so the sender loads the next batch only when this one is done
 if (parentPort) {
-  parentPort.on("message", ({ id, input }) => {
+  const reports = new Map();
+  parentPort.on("message", ({ callId, reportId, type, data }) => {
     try {
-      parentPort.postMessage({ id, result: buildReport(input) });
+      let result;
+      if (type === "start") {
+        reports.set(reportId, createReport(data));
+      } else if (type === "add") {
+        reports.get(reportId).add(data);
+      } else if (type === "finish") {
+        result = reports.get(reportId).finish();
+        reports.delete(reportId);
+      } else if (type === "cancel") {
+        reports.delete(reportId);
+      }
+      parentPort.postMessage({ callId, result });
     } catch (error) {
+      reports.delete(reportId);
       parentPort.postMessage({
-        id,
+        callId,
         error: error instanceof Error ? error.message : String(error),
       });
     }
   });
 }
 
-module.exports = { buildReport };
+module.exports = { createReport };

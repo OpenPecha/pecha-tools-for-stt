@@ -3,6 +3,7 @@ import prisma from "@/service/db";
 // [Reason] Runs report maths in a worker thread so other requests are not blocked
 import { buildReportInWorker } from "@/lib/report-worker-client";
 import { shareInFlight } from "@/lib/in-flight";
+import { loadReportTasks } from "@/lib/report-tasks";
 import { getReportDateRange } from "@/lib/reportDateRange";
 import { getCache, setCache } from "@/lib/cache";
 import { requireFinalReviewerApi } from "@/lib/auth/requireUser";
@@ -75,42 +76,12 @@ export const GET = withAccessLog(async (req: Request) => {
         return { users: {}, reviewers: {}, finalReviewers: {} };
       }
 
-      /* -------- users + tasks -------- */
+      /* -------- users -------- */
 
-      const [users, tasks] = await Promise.all([
-        prisma.user.findMany({
-          where: { group_id: { in: groupIds } },
-          select: { id: true, name: true, role: true, group_id: true },
-        }),
-        prisma.task.findMany({
-          where: {
-            group_id: { in: groupIds },
-            OR: [
-              { submitted_at: { gte: from, lte: to } },
-              { reviewed_at: { gte: from, lte: to } },
-              { finalised_reviewed_at: { gte: from, lte: to } },
-            ],
-          },
-          select: {
-            id: true,
-            group_id: true,
-            state: true,
-            audio_duration: true,
-            transcriber_id: true,
-            reviewer_id: true,
-            final_reviewer_id: true,
-            transcript: true,
-            reviewed_transcript: true,
-            inference_transcript: true,
-            final_transcript: true,
-            transcriber_is_correct: true,
-            reviewer_is_correct: true,
-            submitted_at: true,
-            reviewed_at: true,
-            finalised_reviewed_at: true,
-          },
-        }),
-      ]);
+      const users = await prisma.user.findMany({
+        where: { group_id: { in: groupIds } },
+        select: { id: true, name: true, role: true, group_id: true },
+      });
 
       /* -------- users by group -------- */
       const usersOut: Record<number, any[]> = {};
@@ -124,7 +95,13 @@ export const GET = withAccessLog(async (req: Request) => {
       }
 
       /* ---------------- REPORT LOGIC ---------------- */
-      const report = await buildReportInWorker({ users, tasks, from, to });
+      // [Reason] Stream tasks in batches so a large report cannot use up the server's memory
+      const report = await buildReportInWorker({
+        users,
+        from,
+        to,
+        batches: loadReportTasks({ in: groupIds }, from, to),
+      });
 
       /* ---------------- GROUPING ---------------- */
       // Map user id to group id for quick lookup during grouping
