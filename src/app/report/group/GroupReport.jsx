@@ -13,7 +13,10 @@ import { getCurrentReportCycle, getSiblingReportCycle } from "@/utils/report-dat
 import { calculatePay } from "@/lib/calculatePay";
 
 const GroupReport = ({ groups }) => {
+  // [Reason] Results remember which group/dates they belong to, so they can't be shown with another group's pay rate
   const [data, setData] = useState({
+    key: "",
+    error: "",
     users: [],
     reviewers: [],
     finalReviewers: [],
@@ -22,10 +25,13 @@ const GroupReport = ({ groups }) => {
   const [selectGroup, setSelectGroup] = useQueryState("grp", parseAsString.withDefault(""));
   const [fromDate, setFromDate] = useQueryState("from", parseAsString.withDefault(""));
   const [toDate, setToDate] = useQueryState("to", parseAsString.withDefault(""));
-  const [isLoading, setIsLoading] = useState(false);
   const [isPending, startTransition] = useTransition();
 
   const dates = { from: fromDate, to: toDate };
+  const hasDates = Boolean(fromDate && toDate);
+  // [Reason] Derived, so a cancelled request can't hide the spinner for the newer one
+  const requestKey = `${selectGroup}|${fromDate}|${toDate}`;
+  const isLoading = data.key !== requestKey;
 
   /* ================= INIT DATES ================= */
   useEffect(() => {
@@ -38,17 +44,18 @@ const GroupReport = ({ groups }) => {
 
   /* ================= FETCH GROUP DATA ================= */
   useEffect(() => {
-    if (!selectGroup) return;
+    // [Reason] The API needs both dates, so don't send a request that is sure to fail
+    if (!selectGroup || !fromDate || !toDate) return;
 
     const controller = new AbortController();
+    const key = `${selectGroup}|${fromDate}|${toDate}`;
 
     async function fetchData() {
-      setIsLoading(true);
       try {
         const params = new URLSearchParams({
           groupId: selectGroup,
-          ...(dates.from && { from: dates.from }),
-          ...(dates.to && { to: dates.to }),
+          from: fromDate,
+          to: toDate,
         });
 
         const res = await fetch(
@@ -59,23 +66,31 @@ const GroupReport = ({ groups }) => {
         if (!res.ok) throw new Error("Failed to fetch");
 
         const json = await res.json();
+        if (controller.signal.aborted) return;
         setData({
+          key,
+          error: "",
           users: json.users || [],
           reviewers: json.reviewers || [],
           finalReviewers: json.finalReviewers || [],
         });
       } catch (err) {
-        if (err.name !== "AbortError") {
-          console.error(err);
-        }
-      } finally {
-        setIsLoading(false);
+        if (controller.signal.aborted) return;
+        console.error(err);
+        // [Reason] Show a failure as an error, never as old or zero pay
+        setData({
+          key,
+          error: "Could not load this report. Please reload the page to try again.",
+          users: [],
+          reviewers: [],
+          finalReviewers: [],
+        });
       }
     }
 
     fetchData();
     return () => controller.abort();
-  }, [selectGroup, dates.from, dates.to]);
+  }, [selectGroup, fromDate, toDate]);
 
   /* ================= RENDER ================= */
   return (
@@ -156,10 +171,14 @@ const GroupReport = ({ groups }) => {
       {/* REPORT CONTENT */}
       {selectGroup && (
         <div className="mt-1 grid grid-cols-1 gap-8">
-          {isLoading ? (
+          {!hasDates ? (
+            <p className="text-center py-20">Select both a from and a to date.</p>
+          ) : isLoading ? (
             <div className="flex justify-center py-20">
               <span className="loading loading-spinner loading-lg" />
             </div>
+          ) : data.error ? (
+            <p role="alert" className="text-center py-20 text-error">{data.error}</p>
           ) : (
             <>
               <section className="card bg-base-100 dark:bg-[#222426] border dark:border-none rounded-2xl p-2">

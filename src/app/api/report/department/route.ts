@@ -1,6 +1,9 @@
 import { NextResponse } from "next/server";
 import prisma from "@/service/db";
-import { buildReport } from "@/lib/reportEngine";
+// [Reason] Runs report maths in a worker thread so other requests are not blocked
+import { buildReportInWorker } from "@/lib/report-worker-client";
+import { shareInFlight } from "@/lib/in-flight";
+import { loadReportTasks } from "@/lib/report-tasks";
 import { getReportDateRange } from "@/lib/reportDateRange";
 import { getCache, setCache } from "@/lib/cache";
 import { requireFinalReviewerApi } from "@/lib/auth/requireUser";
@@ -59,104 +62,82 @@ export const GET = withAccessLog(async (req: Request) => {
     }
     const { gte: from, lte: to } = range;
 
-    /* -------- groups -------- */
+    // [Reason] Identical requests wait for the running report instead of repeating it
+    const result = await shareInFlight(cacheKey, async () => {
+      /* -------- groups -------- */
 
-    const groups = await prisma.group.findMany({
-      where: { department_id: departmentId },
-      select: { id: true },
-    });
+      const groups = await prisma.group.findMany({
+        where: { department_id: departmentId },
+        select: { id: true },
+      });
 
-    const groupIds = groups.map(g => g.id);
-    if (!groupIds.length) {
-      return NextResponse.json(
-        { users: {}, reviewers: {}, finalReviewers: {} },
-        { status: 200 }
-      );
-    }
+      const groupIds = groups.map(g => g.id);
+      if (!groupIds.length) {
+        return { users: {}, reviewers: {}, finalReviewers: {} };
+      }
 
-    /* -------- users + tasks -------- */
+      /* -------- users -------- */
 
-    const [users, tasks] = await Promise.all([
-      prisma.user.findMany({
+      const users = await prisma.user.findMany({
         where: { group_id: { in: groupIds } },
         select: { id: true, name: true, role: true, group_id: true },
-      }),
-      prisma.task.findMany({
-        where: {
-          group_id: { in: groupIds },
-          OR: [
-            { submitted_at: { gte: from, lte: to } },
-            { reviewed_at: { gte: from, lte: to } },
-            { finalised_reviewed_at: { gte: from, lte: to } },
-          ],
-        },
-        select: {
-          id: true,
-          group_id: true,
-          state: true,
-          audio_duration: true,
-          transcriber_id: true,
-          reviewer_id: true,
-          final_reviewer_id: true,
-          transcript: true,
-          reviewed_transcript: true,
-          inference_transcript: true,
-          final_transcript: true,
-          transcriber_is_correct: true,
-          reviewer_is_correct: true,
-          submitted_at: true,
-          reviewed_at: true,
-          finalised_reviewed_at: true,
-        },
-      }),
-    ]);
+      });
 
-    /* -------- users by group -------- */
-    const usersOut: Record<number, any[]> = {};
-    const reviewersOut: Record<number, any[]> = {};
-    const finalReviewersOut: Record<number, any[]> = {};
+      /* -------- users by group -------- */
+      const usersOut: Record<number, any[]> = {};
+      const reviewersOut: Record<number, any[]> = {};
+      const finalReviewersOut: Record<number, any[]> = {};
 
-    for (const gid of groupIds) {
-      usersOut[gid] = [];
-      reviewersOut[gid] = [];
-      finalReviewersOut[gid] = [];
-    }
-
-    /* ---------------- REPORT LOGIC ---------------- */
-    const report = buildReport({ users, tasks, from, to });
-
-    /* ---------------- GROUPING ---------------- */
-    // Map user id to group id for quick lookup during grouping
-    const userToGroup = new Map<number, number>();
-    for (const u of users) {
-      userToGroup.set(u.id, u.group_id);
-    }
-
-    for (const stat of report.users) {
-      const gid = userToGroup.get(stat.id);
-      if (gid !== undefined && usersOut[gid]) {
-        usersOut[gid].push(stat);
+      for (const gid of groupIds) {
+        usersOut[gid] = [];
+        reviewersOut[gid] = [];
+        finalReviewersOut[gid] = [];
       }
-    }
 
-    for (const stat of report.reviewers) {
-      const gid = userToGroup.get(stat.id);
-      if (gid !== undefined && reviewersOut[gid]) {
-        reviewersOut[gid].push(stat);
+      /* ---------------- REPORT LOGIC ---------------- */
+      // [Reason] Stream tasks in batches so a large report cannot use up the server's memory
+      const report = await buildReportInWorker({
+        users,
+        from,
+        to,
+        batches: loadReportTasks({ in: groupIds }, from, to),
+      });
+
+      /* ---------------- GROUPING ---------------- */
+      // Map user id to group id for quick lookup during grouping
+      const userToGroup = new Map<number, number>();
+      for (const u of users) {
+        userToGroup.set(u.id, u.group_id);
       }
-    }
 
-    for (const stat of report.finalReviewers) {
-      const gid = userToGroup.get(stat.id);
-      if (gid !== undefined && finalReviewersOut[gid]) {
-        finalReviewersOut[gid].push(stat);
+      for (const stat of report.users) {
+        const gid = userToGroup.get(stat.id);
+        if (gid !== undefined && usersOut[gid]) {
+          usersOut[gid].push(stat);
+        }
       }
-    }
 
-    const result = { users: usersOut, reviewers: reviewersOut, finalReviewers: finalReviewersOut };
+      for (const stat of report.reviewers) {
+        const gid = userToGroup.get(stat.id);
+        if (gid !== undefined && reviewersOut[gid]) {
+          reviewersOut[gid].push(stat);
+        }
+      }
 
-    // Cache result for 1 minute
-    setCache(cacheKey, result, 60000);
+      for (const stat of report.finalReviewers) {
+        const gid = userToGroup.get(stat.id);
+        if (gid !== undefined && finalReviewersOut[gid]) {
+          finalReviewersOut[gid].push(stat);
+        }
+      }
+
+      const result = { users: usersOut, reviewers: reviewersOut, finalReviewers: finalReviewersOut };
+
+      // Cache result for 1 minute
+      setCache(cacheKey, result, 60000);
+
+      return result;
+    });
 
     return NextResponse.json(result, { status: 200 });
   } catch (e: any) {
