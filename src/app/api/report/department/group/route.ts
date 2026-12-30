@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 import prisma from "@/service/db";
-import { buildReport } from "@/lib/reportEngine";
+// [Reason] Runs report maths in a worker thread so other requests are not blocked
+import { buildReportInWorker } from "@/lib/report-worker-client";
+import { shareInFlight } from "@/lib/in-flight";
 import { getReportDateRange } from "@/lib/reportDateRange";
 import { getCache, setCache } from "@/lib/cache";
 import { requireFinalReviewerApi } from "@/lib/auth/requireUser";
@@ -49,54 +51,59 @@ export const GET = withAccessLog(async (req: Request) => {
     }
     const { gte: from, lte: to } = range;
 
-    /* ---------------- DB FETCH (2 QUERIES TOTAL) ---------------- */
+    // [Reason] Identical requests wait for the running report instead of repeating it
+    const result = await shareInFlight(cacheKey, async () => {
+      /* ---------------- DB FETCH (2 QUERIES TOTAL) ---------------- */
 
-    const [users, tasks] = await Promise.all([
-      prisma.user.findMany({
-        where: { group_id: groupId },
-        select: { id: true, name: true, role: true },
-      }),
+      const [users, tasks] = await Promise.all([
+        prisma.user.findMany({
+          where: { group_id: groupId },
+          select: { id: true, name: true, role: true },
+        }),
 
-      prisma.task.findMany({
-        where: {
-          group_id: groupId,
-          OR: [
-            { submitted_at: { gte: from, lte: to } },
-            { reviewed_at: { gte: from, lte: to } },
-            { finalised_reviewed_at: { gte: from, lte: to } },
-          ],
-        },
-        select: {
-          id: true,
-          state: true,
-          audio_duration: true,
-          transcriber_id: true,
-          reviewer_id: true,
-          final_reviewer_id: true,
-          transcript: true,
-          reviewed_transcript: true,
-          inference_transcript: true,
-          final_transcript: true,
-          transcriber_is_correct: true,
-          reviewer_is_correct: true,
-          submitted_at: true,
-          reviewed_at: true,
-          finalised_reviewed_at: true,
-        },
-      }),
-    ]);
+        prisma.task.findMany({
+          where: {
+            group_id: groupId,
+            OR: [
+              { submitted_at: { gte: from, lte: to } },
+              { reviewed_at: { gte: from, lte: to } },
+              { finalised_reviewed_at: { gte: from, lte: to } },
+            ],
+          },
+          select: {
+            id: true,
+            state: true,
+            audio_duration: true,
+            transcriber_id: true,
+            reviewer_id: true,
+            final_reviewer_id: true,
+            transcript: true,
+            reviewed_transcript: true,
+            inference_transcript: true,
+            final_transcript: true,
+            transcriber_is_correct: true,
+            reviewer_is_correct: true,
+            submitted_at: true,
+            reviewed_at: true,
+            finalised_reviewed_at: true,
+          },
+        }),
+      ]);
 
-    /* ---------------- REPORT LOGIC ---------------- */
-    const report = buildReport({ users, tasks, from, to });
+      /* ---------------- REPORT LOGIC ---------------- */
+      const report = await buildReportInWorker({ users, tasks, from, to });
 
-    const result = {
-      users: report.users,
-      reviewers: report.reviewers,
-      finalReviewers: report.finalReviewers
-    };
+      const result = {
+        users: report.users,
+        reviewers: report.reviewers,
+        finalReviewers: report.finalReviewers
+      };
 
-    // Cache result for 1 minute
-    setCache(cacheKey, result, 60000);
+      // Cache result for 1 minute
+      setCache(cacheKey, result, 60000);
+
+      return result;
+    });
 
     return NextResponse.json(result, { status: 200 });
   } catch (e) {

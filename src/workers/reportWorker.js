@@ -1,47 +1,17 @@
-import levenshtein from "fast-levenshtein";
-
-/* ---------- types ---------- */
-
-interface Task {
-  id: number;
-  state: string;
-  audio_duration?: number;
-  transcriber_id?: number | null;
-  reviewer_id?: number | null;
-  final_reviewer_id?: number | null;
-  transcript?: string | null;
-  reviewed_transcript?: string | null;
-  inference_transcript?: string | null;
-  final_transcript?: string | null;
-  transcriber_is_correct?: boolean | null;
-  reviewer_is_correct?: boolean | null;
-  submitted_at?: Date | null;
-  reviewed_at?: Date | null;
-  finalised_reviewed_at?: Date | null;
-}
+// [Reason] Report maths runs in a worker thread so transcript comparisons never block the web server.
+// Plain CommonJS because Node loads this file directly, outside the Next.js bundle.
+const { parentPort } = require("node:worker_threads");
+const levenshtein = require("fast-levenshtein");
 
 /* ---------- helpers ---------- */
 
-/**
- * DB stores IST as UTC literal (e.g. 12:00 PM IST is 12:00 PM UTC).
- * We parse the date as a literal UTC start/end of day.
- */
-export function parseLiteralUTC(ds?: string | null | Date, endOfDay = false) {
-  if (!ds) return undefined;
-  if (ds instanceof Date) return ds;
-
-  const dateStr = ds.split("T")[0];
-  const suffix = endOfDay ? "T23:59:59.999Z" : "T00:00:00.000Z";
-  return new Date(dateStr + suffix);
-}
-
-export function tibetanSyllableCount(text?: string | null) {
+function tibetanSyllableCount(text) {
   if (!text) return 0;
   const tibetanOnly = text.replace(/[^\u0F00-\u0FFF]+/g, "");
   return tibetanOnly.split(/[་།]/).filter(Boolean).length;
 }
 
-function inRange(dt: any, from?: Date, to?: Date) {
+function inRange(dt, from, to) {
   if (!dt) return false;
   // Convert to date if it's a string fromprisma
   const d = dt instanceof Date ? dt : new Date(dt);
@@ -53,20 +23,15 @@ function inRange(dt: any, from?: Date, to?: Date) {
 
 /* ---------- main engine ---------- */
 
-export function buildReport({
+function buildReport({
   users,
   tasks,
   from,
   to,
-}: {
-  users: any[];
-  tasks: Task[];
-  from?: Date;
-  to?: Date;
 }) {
   /* ---------- CACHES (Request Level) ---------- */
-  const syllableCache = new Map<string, number>();
-  const getSyllables = (txt?: string | null): number => {
+  const syllableCache = new Map();
+  const getSyllables = (txt) => {
     if (!txt) return 0;
     const cached = syllableCache.get(txt);
     if (cached !== undefined) return cached;
@@ -76,8 +41,8 @@ export function buildReport({
     return val;
   };
 
-  const cerCache = new Map<string, number>();
-  const getCer = (a?: string | null, b?: string | null): number => {
+  const cerCache = new Map();
+  const getCer = (a, b) => {
     if (!a || !b) return 0;
     const key = a < b ? `${a}|${b}` : `${b}|${a}`;
     const cached = cerCache.get(key);
@@ -89,9 +54,9 @@ export function buildReport({
   };
 
   /* ---------- TASK MAPS ---------- */
-  const transcriberMap = new Map<number, Task[]>();
-  const reviewerMap = new Map<number, Task[]>();
-  const finalReviewerMap = new Map<number, Task[]>();
+  const transcriberMap = new Map();
+  const reviewerMap = new Map();
+  const finalReviewerMap = new Map();
 
   for (const t of tasks) {
     if (t.transcriber_id !== null && t.transcriber_id !== undefined) {
@@ -123,9 +88,9 @@ export function buildReport({
   }
 
   /* ---------- OUTPUT ---------- */
-  const usersOut: any[] = [];
-  const reviewersOut: any[] = [];
-  const finalReviewersOut: any[] = [];
+  const usersOut = [];
+  const reviewersOut = [];
+  const finalReviewersOut = [];
 
   /* ---------- USERS ---------- */
   for (const u of users) {
@@ -292,3 +257,19 @@ export function buildReport({
     finalReviewers: finalReviewersOut,
   };
 }
+
+// [Reason] Answer each request by id; report failures explicitly so pay is never shown from a partial result
+if (parentPort) {
+  parentPort.on("message", ({ id, input }) => {
+    try {
+      parentPort.postMessage({ id, result: buildReport(input) });
+    } catch (error) {
+      parentPort.postMessage({
+        id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+}
+
+module.exports = { buildReport };

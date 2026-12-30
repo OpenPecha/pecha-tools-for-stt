@@ -1,6 +1,5 @@
 "use client";
-// [Reason] Import useCallback since handleLoadDepartmentTotals is now memoized with it; missing import caused a "useCallback is not defined" ReferenceError.
-import React, { useEffect, useMemo, useState, useRef, useCallback } from "react";
+import React, { useEffect, useMemo, useState, useRef } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { useQueryState, parseAsString, parseAsBoolean } from "nuqs";
 
@@ -34,6 +33,10 @@ const DepartmentReport = ({ departments }) => {
   const [deptTotalsLoaded, setDeptTotalsLoaded] = useState(false);
   const [deptTotalsLoading, setDeptTotalsLoading] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
+  // [Reason] Show failed loads as errors instead of zero pay; retry count lets the button re-run a failed load
+  const [groupError, setGroupError] = useState("");
+  const [deptTotalsError, setDeptTotalsError] = useState("");
+  const [deptTotalsRetry, setDeptTotalsRetry] = useState(0);
 
   const [usersStatistic, setUsersStatistic] = useState({});
   const [reviewersStatistic, setReviewersStatistic] = useState({});
@@ -116,12 +119,15 @@ const DepartmentReport = ({ departments }) => {
   useEffect(() => {
     // Only fetch group data if we are NOT showing dept totals and have an active group
     if (showDeptTotals || !activeGroupId) return;
+    // [Reason] The API needs both dates, so wait for them instead of flashing an error on first load
+    if (!dates.from || !dates.to) return;
 
     const gid = String(activeGroupId);
     const controller = new AbortController();
 
     async function fetchGroup() {
       setIsLoading(true);
+      setGroupError("");
       try {
         const qs = new URLSearchParams({
           groupId: gid,
@@ -153,8 +159,9 @@ const DepartmentReport = ({ departments }) => {
           }));
         }
       } catch (error) {
-        if (error.name !== "AbortError") {
+        if (!controller.signal.aborted) {
           console.error("Failed to fetch group data:", error);
+          setGroupError("Could not load this report. Please reload the page to try again.");
         }
       } finally {
         if (!controller.signal.aborted) {
@@ -168,75 +175,69 @@ const DepartmentReport = ({ departments }) => {
   }, [activeGroupId, dates.from, dates.to, showDeptTotals]); // Primative dependencies
 
   /* ================= DEPARTMENT TOTAL ================= */
-  // [Reason] Memoize so it has a stable identity usable in the auto-fetch effect deps and onClick, avoiding stale closures and re-creation each render.
-  const handleLoadDepartmentTotals = useCallback(async () => {
+  // [Reason] The button only switches view; the effect below owns loading so it can be cancelled
+  const handleLoadDepartmentTotals = () => {
     if (!selectDepartment) return;
-
-    // Switch to Department View
     setShowDeptTotals(true);
     setActiveGroupId("");
+    if (deptTotalsError) setDeptTotalsRetry((n) => n + 1);
+  };
 
-    if (deptTotalsLoaded || deptTotalsLoading) return;
-
-    setDeptTotalsLoading(true);
-
-    try {
-      // Fetch each group's statistics in parallel
-      const fetchGroupPromises = groups.map(async (group) => {
-        const gid = String(group.id);
-        const qs = new URLSearchParams({
-          groupId: gid,
-          ...(dates.from && { from: dates.from }),
-          ...(dates.to && { to: dates.to }),
-        });
-        const res = await fetch(`/api/report/department/group?${qs}`, {
-          cache: "no-store",
-        });
-        if (!res.ok) throw new Error(`Failed to fetch group ${gid}`);
-        const data = await res.json();
-        return { gid, data };
-      });
-
-      const results = await Promise.all(fetchGroupPromises);
-
-      // Merge results into state
-      setUsersStatistic((p) => {
-        const next = { ...p };
-        results.forEach(({ gid, data }) => {
-          next[gid] = data.users || [];
-        });
-        return next;
-      });
-      setReviewersStatistic((p) => {
-        const next = { ...p };
-        results.forEach(({ gid, data }) => {
-          next[gid] = data.reviewers || [];
-        });
-        return next;
-      });
-      setFinalReviewersStatistic((p) => {
-        const next = { ...p };
-        results.forEach(({ gid, data }) => {
-          next[gid] = data.finalReviewers || [];
-        });
-        return next;
-      });
-
-      setDeptTotalsLoaded(true);
-    } catch (e) {
-      console.error("Failed to load department totals:", e);
-    } finally {
-      setDeptTotalsLoading(false);
-    }
-  }, [selectDepartment, deptTotalsLoaded, deptTotalsLoading, groups, dates.from, dates.to, setShowDeptTotals, setActiveGroupId]);
-
-  /* Auto-fetch Department Totals when in Department View and dates change */
-  // [Reason] Depend on the memoized loader (which itself tracks dates/groups) and include deptTotalsLoading for complete, loop-free deps.
+  // [Reason] Load one group at a time to limit server load; changing department, dates or view cancels the rest
   useEffect(() => {
-    if (showDeptTotals && selectDepartment && !deptTotalsLoaded && !deptTotalsLoading) {
-      handleLoadDepartmentTotals();
+    if (!showDeptTotals || !selectDepartment || deptTotalsLoaded) return;
+    if (!dates.from || !dates.to) return;
+
+    const controller = new AbortController();
+
+    async function loadTotals() {
+      setDeptTotalsLoading(true);
+      setDeptTotalsError("");
+      const users = {};
+      const reviewers = {};
+      const finalReviewers = {};
+
+      try {
+        for (const group of groups) {
+          const gid = String(group.id);
+          const qs = new URLSearchParams({
+            groupId: gid,
+            from: dates.from,
+            to: dates.to,
+          });
+          const res = await fetch(`/api/report/department/group?${qs}`, {
+            cache: "no-store",
+            signal: controller.signal,
+          });
+          if (!res.ok) throw new Error(`Failed to fetch group ${gid}`);
+          const data = await res.json();
+          users[gid] = data.users || [];
+          reviewers[gid] = data.reviewers || [];
+          finalReviewers[gid] = data.finalReviewers || [];
+        }
+        if (controller.signal.aborted) return;
+
+        // [Reason] Publish only when every group has loaded, so a partial total is never shown
+        setUsersStatistic((p) => mergeByGroupId(p, users));
+        setReviewersStatistic((p) => mergeByGroupId(p, reviewers));
+        setFinalReviewersStatistic((p) => mergeByGroupId(p, finalReviewers));
+        setDeptTotalsLoaded(true);
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        console.error("Failed to load department totals:", error);
+        setDeptTotalsError("Could not load department totals. Click Show Department Totals to try again.");
+      } finally {
+        if (!controller.signal.aborted) setDeptTotalsLoading(false);
+      }
     }
-  }, [showDeptTotals, selectDepartment, deptTotalsLoaded, deptTotalsLoading, handleLoadDepartmentTotals]);
+
+    loadTotals();
+    return () => {
+      controller.abort();
+      // [Reason] A cancelled load must not leave the button disabled
+      setDeptTotalsLoading(false);
+    };
+  }, [showDeptTotals, selectDepartment, deptTotalsLoaded, groups, dates.from, dates.to, deptTotalsRetry]);
 
   const activeGroup = groups.find(
     (g) => String(g.id) === activeGroupId
@@ -356,6 +357,8 @@ const DepartmentReport = ({ departments }) => {
             <div className="flex justify-center py-20">
               <span className="loading loading-spinner loading-lg" />
             </div>
+          ) : groupError ? (
+            <p role="alert" className="text-center py-20 text-error">{groupError}</p>
           ) : (
             <>
               <section className="card bg-base-100 dark:bg-[#222426] border dark:border-none rounded-2xl p-2">
@@ -405,6 +408,9 @@ const DepartmentReport = ({ departments }) => {
       )}
 
       {/* DEPT TOTALS: Show ONLY if in Dept View */}
+      {showDeptTotals && deptTotalsError && (
+        <p role="alert" className="text-center py-20 text-error">{deptTotalsError}</p>
+      )}
       {showDeptTotals && deptTotalsLoaded && (
         <section className="mt-8 card bg-base-100 dark:bg-[#222426] border dark:border-none rounded-2xl p-2">
           <h3 className="font-sans text-xl mb-3 text-center font-bold uppercase">
