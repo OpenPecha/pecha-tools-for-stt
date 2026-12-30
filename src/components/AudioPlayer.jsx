@@ -4,9 +4,14 @@ import { BsFillPlayFill, BsFillPauseFill } from "react-icons/bs";
 import { ImLoop } from "react-icons/im";
 import toast from "react-hot-toast";
 import AppContext from "./AppContext";
+// [Reason] fetchAudioBlob backs the recovery path for failed media loads.
 import {
+  AudioDownloadError,
+  SUPPORTED_BROWSERS,
+  fetchAudioBlob,
   getAudioErrorMessage,
   getAudioMimeTypeFromUrl,
+  getBrowserHelp,
   logAudioDiagnostic,
   normalizeAudioUrl,
   safeAudioPlay,
@@ -49,6 +54,8 @@ export const AudioPlayer = ({ tasks, audioRef }) => {
   const detectedMimeType = getAudioMimeTypeFromUrl(audioUrl);
   const autoPlayAttemptedRef = useRef(false);
   const decodeRetryRef = useRef(0);
+  // [Reason] Limit automatic re-downloads to one per load so a truly bad file cannot loop forever.
+  const recoveryStateRef = useRef("idle"); // "idle" | "running" | "done"
 
   // Hidden audio elements make the same request the player will make, so the
   // next tasks' files are already in the browser cache when the user advances.
@@ -99,6 +106,17 @@ export const AudioPlayer = ({ tasks, audioRef }) => {
   const handlePlayPause = useCallback(async () => {
     const audio = audioRef.current;
     if (!audio) return;
+
+    // [Reason] play() always rejects on an errored element, so reload it; canplaythrough then starts playback.
+    if (audio.error) {
+      if (recoveryStateRef.current === "running") return;
+      recoveryStateRef.current = "idle";
+      decodeRetryRef.current = 0;
+      autoPlayAttemptedRef.current = false;
+      setPlaybackError(null);
+      audio.load();
+      return;
+    }
 
     if (audio.paused) {
       setPlaybackError(null);
@@ -193,6 +211,48 @@ export const AudioPlayer = ({ tasks, audioRef }) => {
     const audio = audioRef.current;
     if (!audio) return;
 
+    // [Reason] Scope recovery to this task so a late download can never replace the next task's audio.
+    const recoveryController = new AbortController();
+    let recoveredObjectUrl = null;
+    recoveryStateRef.current = "idle";
+
+    const showError = (message, details = {}) => {
+      setIsPlaying(false);
+      setPlaybackError(message);
+      logAudioDiagnostic("error", { url: audioUrl, taskId, message, ...details });
+      toast.error(message);
+    };
+
+    // [Reason] Safari/Chrome report failed downloads as "source not supported"; fetching the file directly
+    // skips a bad cached response and reveals the real cause if it still fails.
+    const recoverFromLoadError = async (errorCode) => {
+      recoveryStateRef.current = "running";
+      setIsPlaying(false);
+      setPlaybackError(null);
+      logAudioDiagnostic("load-recovery", { url: audioUrl, taskId, code: errorCode });
+      try {
+        const blob = await fetchAudioBlob(audioUrl, {
+          signal: recoveryController.signal,
+        });
+        if (recoveryController.signal.aborted) return;
+        if (recoveredObjectUrl) URL.revokeObjectURL(recoveredObjectUrl);
+        recoveredObjectUrl = URL.createObjectURL(blob);
+        recoveryStateRef.current = "done";
+        autoPlayAttemptedRef.current = false;
+        audio.src = recoveredObjectUrl;
+        audio.load();
+      } catch (error) {
+        if (recoveryController.signal.aborted) return;
+        recoveryStateRef.current = "done";
+        showError(
+          error instanceof AudioDownloadError
+            ? error.message
+            : "Failed to load or play audio.",
+          { code: errorCode }
+        );
+      }
+    };
+
     logAudioDiagnostic("init", {
       url: audioUrl,
       taskId,
@@ -280,18 +340,22 @@ export const AudioPlayer = ({ tasks, audioRef }) => {
         return;
       }
 
-      const message = getAudioErrorMessage(audio.error);
-      setIsPlaying(false);
-      setPlaybackError(message);
-      logAudioDiagnostic("error", {
-        url: audioUrl,
-        taskId,
-        message,
+      // [Reason] Try one direct download before showing an error the user cannot act on.
+      if (recoveryStateRef.current === "running") return;
+      if (audioUrl && recoveryStateRef.current === "idle") {
+        void recoverFromLoadError(errorCode);
+        return;
+      }
+
+      // [Reason] A freshly downloaded file that still fails really is a file/format problem.
+      const message = recoveredObjectUrl
+        ? "This audio file could not be played. It may be corrupted or unsupported."
+        : getAudioErrorMessage(audio.error);
+      showError(message, {
         code: errorCode,
         networkState: audio.networkState,
         readyState: audio.readyState,
       });
-      toast.error(message);
     };
 
     audio.addEventListener("loadstart", onLoadStart);
@@ -308,8 +372,15 @@ export const AudioPlayer = ({ tasks, audioRef }) => {
     if (audio.readyState >= HTMLMediaElement.HAVE_ENOUGH_DATA) {
       onCanPlayThrough();
     }
+    // [Reason] A load that failed before hydration never re-fires its error event, so handle it here.
+    if (audio.error) {
+      onError();
+    }
 
     return () => {
+      // [Reason] Stop pending downloads and free the recovered file when the task changes.
+      recoveryController.abort();
+      if (recoveredObjectUrl) URL.revokeObjectURL(recoveredObjectUrl);
       audio.removeEventListener("loadstart", onLoadStart);
       audio.removeEventListener("loadedmetadata", onLoadedMetadata);
       audio.removeEventListener("canplay", onCanPlay);
@@ -320,6 +391,11 @@ export const AudioPlayer = ({ tasks, audioRef }) => {
       audio.removeEventListener("error", onError);
     };
   }, [audioRef, audioUrl, taskId, detectedMimeType, notifyPlaybackFailure]);
+
+  // [Reason] Errors are only set in the browser, so navigator is safe here and hydration still matches.
+  const browserHelp = playbackError
+    ? getBrowserHelp(navigator.userAgent, navigator.maxTouchPoints)
+    : null;
 
   // [Reason] Preserve theme-aware control styling from the current branch UI refresh.
   const baseBtn =
@@ -349,9 +425,22 @@ export const AudioPlayer = ({ tasks, audioRef }) => {
         src={audioUrl || undefined}
       />
       {playbackError ? (
-        <p className="text-sm text-error w-full" role="alert">
-          {playbackError}
-        </p>
+        // [Reason] Give users steps they can take themselves before reporting the problem.
+        <div className="text-sm w-full mt-2 space-y-1" role="alert">
+          <p className="text-error">{playbackError}</p>
+          <p className="text-slate-700 dark:text-slate-300">
+            {browserHelp.hardRefresh ? (
+              <>
+                Hard refresh: <kbd className="font-semibold">{browserHelp.hardRefresh}</kbd>
+              </>
+            ) : (
+              "Close this tab, then open the page again."
+            )}
+          </p>
+          <p className="text-slate-700 dark:text-slate-300">
+            Your browser: {browserHelp.browser}. Supported browsers: {SUPPORTED_BROWSERS}.
+          </p>
+        </div>
       ) : null}
       <div className="mt-4 flex items-center justify-center">
         <div className="flex items-center gap-2 p-1.5 rounded-xl bg-slate-50 dark:bg-neutral-800 border border-slate-200 dark:border-white/5 shadow-sm">

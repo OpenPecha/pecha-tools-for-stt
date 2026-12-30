@@ -49,9 +49,90 @@ export function getAudioErrorMessage(error: MediaError | null): string {
     case MediaError.MEDIA_ERR_DECODE:
       return "Audio could not be decoded. The file may be corrupted or unsupported.";
     case MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED:
-      return "Audio format is not supported by this browser.";
+      // [Reason] Browsers also use this code for failed downloads, so don't blame the format alone.
+      return "Audio could not be loaded. Check your connection and press play to try again.";
     default:
       return "Failed to load or play audio.";
+  }
+}
+
+// [Reason] Tell users which browsers to switch to when audio will not play.
+export const SUPPORTED_BROWSERS = "Chrome, Edge, Firefox, Safari (latest versions)";
+
+// [Reason] Hard refresh shortcuts differ by browser and OS, so show only the one that works for this user.
+export function getBrowserHelp(
+  userAgent: string,
+  maxTouchPoints = 0
+): { browser: string; hardRefresh: string | null } {
+  // [Reason] Edge and Opera also contain "Chrome", and Chrome contains "Safari", so order matters.
+  const browser = /Edg(e|A|iOS)?\//.test(userAgent)
+    ? "Edge"
+    : /OPR\//.test(userAgent)
+      ? "Opera"
+      : /(Firefox|FxiOS)\//.test(userAgent)
+        ? "Firefox"
+        : /(Chrome|CriOS)\//.test(userAgent)
+          ? "Chrome"
+          : /Version\/.*Safari\//.test(userAgent)
+            ? "Safari"
+            : "Unknown browser";
+
+  const isMac = /Macintosh/.test(userAgent);
+  // [Reason] iPads identify as Macs but have touch; phones and tablets have no hard refresh shortcut.
+  const isMobile =
+    /Android|iPhone|iPad|Mobile/.test(userAgent) || (isMac && maxTouchPoints > 1);
+  if (isMobile) return { browser, hardRefresh: null };
+  if (!isMac) return { browser, hardRefresh: "Ctrl + Shift + R" };
+  return {
+    browser,
+    hardRefresh: browser === "Safari" ? "Cmd + Option + R" : "Cmd + Shift + R",
+  };
+}
+
+// [Reason] Carries a user-facing message that says why the download failed, which MediaError cannot.
+export class AudioDownloadError extends Error {}
+
+type FetchAudioOptions = {
+  signal?: AbortSignal;
+  retryDelaysMs?: number[];
+};
+
+// [Reason] Recover from failed media loads by bypassing the browser cache and retrying brief network drops.
+export async function fetchAudioBlob(
+  url: string,
+  { signal, retryDelaysMs = [1000, 2000] }: FetchAudioOptions = {}
+): Promise<Blob> {
+  for (let attempt = 0; ; attempt += 1) {
+    let status: number | undefined;
+    try {
+      const response = await fetch(url, { cache: "reload", signal });
+      if (response.ok) {
+        const data = await response.arrayBuffer();
+        return new Blob([data], {
+          type:
+            getAudioMimeTypeFromUrl(url) ??
+            response.headers.get("content-type") ??
+            "",
+        });
+      }
+      status = response.status;
+    } catch (error) {
+      if (signal?.aborted) throw error;
+    }
+
+    // [Reason] A missing or forbidden file will not appear on retry, so report it immediately.
+    if (status !== undefined && status >= 400 && status < 500 && status !== 429) {
+      throw new AudioDownloadError(`Audio file is unavailable (HTTP ${status}).`);
+    }
+    if (attempt >= retryDelaysMs.length) {
+      throw new AudioDownloadError(
+        status === undefined
+          ? "Could not download the audio. Check your connection and press play to try again."
+          : `Audio server error (HTTP ${status}). Press play to try again.`
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt]));
+    signal?.throwIfAborted();
   }
 }
 
